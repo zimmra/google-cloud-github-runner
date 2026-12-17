@@ -1,11 +1,55 @@
 """
 Service for processing webhook events.
 """
+import concurrent.futures
 import logging
+import os
 import re
-from app.clients import GitHubClient, GCloudClient
+import threading
+from app.clients import GitHubClient, GCloudClient, TasksClient
+from app.clients.gcloud_client import InsertPending
+from app.clients.tasks_client import CHECK_DELAY_SECONDS
 
 logger = logging.getLogger(__name__)
+
+# One delayed check per provisioned job, for up to an hour. Stop a broken image from
+# accumulating offline VMs even if the original job never starts.
+MAX_CHECKS = 20
+MAX_OFFLINE_PER_JOB = 2
+
+REPO_URL_PATTERN = re.compile(r'^https://github\.com/[\w\-\.]+/[\w\-\.]+$')
+OWNER_URL_PATTERN = re.compile(r'^https://github\.com/[\w\-\.]+$')
+REPO_NAME_PATTERN = re.compile(r'^[\w\-\.]+/[\w\-\.]+$')
+
+# With a Cloud Tasks queue configured (PROVISION_QUEUE) the webhook only enqueues one task per job
+# and the task creates the VM (see provision_from_task). Otherwise:
+# With ASYNC_PROVISIONING=true the webhook answers GitHub at once and creates the runner VM in a
+# background thread. Creating a VM now waits for the insert operation (and may fall back across
+# zones), which takes longer than GitHub's 10 second webhook timeout. Cloud Run must then keep
+# CPU allocated outside requests (cpu_idle = false), or the background work is throttled.
+ASYNC_PROVISIONING_ENV = 'ASYNC_PROVISIONING'
+PROVISIONING_WORKERS_ENV = 'PROVISIONING_WORKERS'
+DEFAULT_PROVISIONING_WORKERS = 8
+
+_executor = None
+_executor_lock = threading.Lock()
+
+
+def async_provisioning_enabled():
+    """True when queued jobs are provisioned in the background."""
+    return os.environ.get(ASYNC_PROVISIONING_ENV, 'false').lower() == 'true'
+
+
+def _provisioning_executor():
+    """The process-wide thread pool that creates runner VMs in the background."""
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            workers = int(os.environ.get(PROVISIONING_WORKERS_ENV, DEFAULT_PROVISIONING_WORKERS))
+            _executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix='provision'
+            )
+        return _executor
 
 
 class WebhookService:
@@ -15,6 +59,7 @@ class WebhookService:
         """Initialize WebhookService with API clients."""
         self.github_client = GitHubClient()
         self.gcloud_client = GCloudClient()
+        self.tasks_client = TasksClient()
 
     def _validate_payload(self, payload):
         """Validate webhook payload structure and content."""
@@ -53,10 +98,9 @@ class WebhookService:
         action = payload.get('action')
         workflow_job = payload.get('workflow_job', {})
         labels = workflow_job.get('labels', [])
-        repo_url = payload.get('repository', {}).get('html_url')
         repo_name = payload.get('repository', {}).get('full_name')
-        repo_owner_url = payload.get('repository', {}).get('owner', {}).get('html_url')
         org_name = payload.get('organization', {}).get('login')
+        job_id = workflow_job.get('id')
 
         # Sanitize log output - don't log full payload
         logger.info(
@@ -80,10 +124,38 @@ class WebhookService:
                     template_name,
                     delivery_id,
                 )
+                if self.tasks_client.enabled and isinstance(job_id, int):
+                    task_payload = {
+                        'job_id': job_id,
+                        'template_name': template_name,
+                        'repo_url': payload['repository'].get('html_url'),
+                        'repo_owner_url': payload['repository'].get('owner', {}).get('html_url'),
+                        'repo_name': repo_name,
+                        'org_name': org_name,
+                        'delivery_id': delivery_id,
+                    }
+                    try:
+                        outcome = self.tasks_client.enqueue_provision(task_payload, job_id, delivery_id=delivery_id)
+                        return {'action': outcome, 'runner_name': None}
+                    except Exception as e:
+                        # Better a runner created here than none: fall through to direct provisioning.
+                        logger.error(
+                            "Could not enqueue provisioning for job %s (%s); provisioning directly, delivery_id: %s",
+                            job_id,
+                            e,
+                            delivery_id,
+                        )
+                if async_provisioning_enabled():
+                    _provisioning_executor().submit(
+                        self._provision_in_background,
+                        template_name,
+                        repo_name,
+                        org_name,
+                        delivery_id,
+                    )
+                    return {'action': 'accepted', 'runner_name': None}
                 instance_name = self._handle_queued_job(
                     template_name,
-                    repo_url,
-                    repo_owner_url,
                     repo_name,
                     org_name,
                     delivery_id=delivery_id,
@@ -107,55 +179,193 @@ class WebhookService:
 
         return {'action': 'ignored', 'runner_name': None}
 
+    def provision_from_task(self, payload):
+        """
+        Create the runner VM for one queued job, as asked by a Cloud Tasks task.
+
+        Successful inserts schedule a check for the requesting job. GitHub may assign
+        the new runner to any matching job, including one from a different run.
+        """
+        job_id = payload.get('job_id')
+        template_name = payload.get('template_name')
+        repo_url = payload.get('repo_url')
+        repo_owner_url = payload.get('repo_owner_url')
+        repo_name = payload.get('repo_name')
+        org_name = payload.get('org_name')
+        delivery_id = payload.get('delivery_id')
+        if not isinstance(job_id, int) or not isinstance(template_name, str) or not template_name:
+            raise ValueError("job_id and template_name are required")
+        if not isinstance(repo_name, str) or not REPO_NAME_PATTERN.match(repo_name):
+            raise ValueError("Invalid repository name")
+        if repo_url and not REPO_URL_PATTERN.match(repo_url):
+            raise ValueError("Invalid repository URL format")
+        if repo_owner_url and not OWNER_URL_PATTERN.match(repo_owner_url):
+            raise ValueError("Invalid repository owner URL format")
+
+        if org_name and org_name.lower() != repo_name.split('/')[0].lower():
+            raise ValueError("Organization does not match repository")
+        check = payload.get('check', 0)
+        if type(check) is not int or not 0 <= check <= MAX_CHECKS:
+            raise ValueError("Invalid check number")
+
+        result = self._ensure_runner(job_id, template_name, repo_name, org_name, delivery_id, check)
+        if self.tasks_client.enabled and result['action'] in ('created', 'waiting'):
+            if check < MAX_CHECKS:
+                self.tasks_client.enqueue_check(payload)
+            else:
+                logger.error("Runner checks exhausted for job %s, delivery_id: %s", job_id, delivery_id)
+        return result
+
+    def _ensure_runner(self, job_id, template_name, repo_name, org_name, delivery_id, check):
+        # Let Cloud Tasks retry GitHub outages. An unknown status cannot justify another VM.
+        status = self.github_client.get_workflow_job_status(repo_name, job_id)
+        if status != 'queued':
+            logger.info("Job %s is %s, no longer queued; skipping, delivery_id: %s", job_id, status, delivery_id)
+            return {'action': 'skipped', 'runner_name': None, 'reason': f'job {status}'}
+
+        if check:
+            reason = self._wait_reason(job_id, template_name, repo_name, org_name, check)
+            if reason:
+                logger.info("Job %s check %s waiting: %s", job_id, check, reason)
+                return {'action': 'waiting', 'runner_name': None, 'reason': reason}
+            # Recheck after listing the pool so a job assigned during the scan is left alone.
+            if self.github_client.get_workflow_job_status(repo_name, job_id) != 'queued':
+                return {'action': 'skipped', 'runner_name': None, 'reason': 'no longer queued'}
+            logger.warning("Replacing missing capacity for queued job %s on %s, check %s", job_id, template_name, check)
+        else:
+            existing = self.gcloud_client.find_live_instance_for_job(job_id)
+            if existing:
+                return {'action': 'waiting', 'runner_name': existing, 'reason': 'vm exists'}
+
+        instance_name = self._handle_queued_job(
+            template_name, repo_name, org_name, delivery_id=delivery_id, job_id=job_id, check=check
+        )
+        if instance_name is None:
+            return {'action': 'skipped', 'runner_name': None, 'reason': 'no matching template'}
+        return {'action': 'created', 'runner_name': instance_name, 'reason': ''}
+
+    def _wait_reason(self, job_id, template_name, repo_name, org_name, check):
+        """Only replace a missing slot. A busy VM cannot serve a second job, whatever its original label."""
+        runners = self.github_client.pool_runners(template_name, org_name, repo_name)
+        offline = 0
+        for name, origin, generation, age in self.gcloud_client.live_pool(template_name, org_name, repo_name):
+            if origin == str(job_id) and generation is not None and int(generation) >= check:
+                return 'already replaced'
+            runner = runners.get(name)
+            if runner and runner['busy']:
+                continue
+            if runner and runner['status'] == 'online':
+                return 'idle runner'
+            if age < CHECK_DELAY_SECONDS:
+                return 'runner starting'
+            if origin == str(job_id):
+                offline += 1
+        if offline >= MAX_OFFLINE_PER_JOB:
+            return 'offline runner limit'
+        return None
+
     def _handle_queued_job(
         self,
         template_name,
-        repo_url,
-        repo_owner_url,
         repo_name,
         org_name,
         delivery_id=None,
+        job_id=None,
+        check=0,
     ):
         """Handle queued workflow job.
 
         Returns:
             str or None: The name of the created runner instance.
         """
+        if org_name:
+            scope = {'org_name': org_name}
+        elif repo_name:
+            scope = {'repo_name': repo_name}
+        else:
+            logger.error(
+                "Neither repository nor organization found in payload. "
+                "Ignoring job. delivery_id: %s",
+                delivery_id,
+            )
+            return None
+
         try:
-            # Get registration token
-            if org_name:
-                # Create GitHub Actions runner instance for organization
-                token = self.github_client.get_registration_token(
-                    org_name=org_name, delivery_id=delivery_id
-                )
-                return self.gcloud_client.create_runner_instance(
-                    token,
-                    repo_owner_url,
+            template = self.gcloud_client.find_template(template_name)
+            if not template:
+                logger.warning(
+                    "No matching instance template found for label '%s'. "
+                    "Skipping instance creation. delivery_id: %s",
                     template_name,
-                    repo_name,
-                    delivery_id=delivery_id,
-                )
-            elif repo_name:
-                # Create GitHub Actions runner instance for repository
-                token = self.github_client.get_registration_token(
-                    repo_name=repo_name, delivery_id=delivery_id
-                )
-                return self.gcloud_client.create_runner_instance(
-                    token, repo_url, template_name, repo_name, delivery_id=delivery_id
-                )
-            else:
-                logger.error(
-                    "Neither repository nor organization found in payload. "
-                    "Ignoring job. delivery_id: %s",
                     delivery_id,
                 )
                 return None
+            logger.info(
+                "Found matching instance template: %s, delivery_id: %s",
+                template.name,
+                delivery_id,
+            )
+
+            instance_name = self.gcloud_client.new_instance_name(template)
+            jit_config, runner_id = self.github_client.generate_jit_config(
+                instance_name, [template_name], delivery_id=delivery_id, **scope
+            )
+            try:
+                return self.gcloud_client.create_runner_instance(
+                    jit_config,
+                    template,
+                    instance_name,
+                    repo_name,
+                    delivery_id=delivery_id,
+                    runner_label=template_name,
+                    **({'job_id': job_id} if job_id is not None else {}),
+                    **({'check': check} if check else {}),
+                )
+            except InsertPending:
+                # The queue will check for the VM before retrying. Its registration must remain usable.
+                raise
+            except Exception:
+                # Don't leave an orphaned offline runner registration behind.
+                try:
+                    self.github_client.delete_runner(runner_id, delivery_id=delivery_id, **scope)
+                except Exception as cleanup_error:
+                    logger.error(
+                        "Failed to delete runner registration %s: %s, delivery_id: %s",
+                        runner_id,
+                        cleanup_error,
+                        delivery_id,
+                    )
+                raise
 
         except Exception as e:
             logger.error(
                 "Failed to spawn runner: %s, delivery_id: %s", str(e), delivery_id
             )
             raise
+
+    def _provision_in_background(
+        self, template_name, repo_name, org_name, delivery_id=None
+    ):
+        """Create the runner VM off the request thread; a failure is logged, never raised."""
+        try:
+            instance_name = self._handle_queued_job(
+                template_name,
+                repo_name,
+                org_name,
+                delivery_id=delivery_id,
+            )
+            logger.info(
+                "Background provisioning finished, runner_name: %s, delivery_id: %s",
+                instance_name,
+                delivery_id,
+            )
+        except Exception as e:
+            # _handle_queued_job already logged the cause; this marks the job as left queued.
+            logger.error(
+                "Background provisioning failed; the job stays queued: %s, delivery_id: %s",
+                e,
+                delivery_id,
+            )
 
     def _handle_completed_job(self, workflow_job, delivery_id=None):
         """Handle completed workflow job.
