@@ -77,7 +77,8 @@ def _exhausted():
 
 def _create(client):
     return client.create_runner_instance(
-        'tok', 'https://github.com/o/r', 'gcp-ubuntu-24-04-8core', instance_label='o/r'
+        'jit', client.find_template('gcp-ubuntu-24-04-8core'), 'gcp-runner-test',
+        instance_label='o/r', runner_label='gcp-ubuntu-24-04-8core'
     )
 
 

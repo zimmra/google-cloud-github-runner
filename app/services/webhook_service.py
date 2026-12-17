@@ -91,9 +91,7 @@ class WebhookService:
         action = payload.get('action')
         workflow_job = payload.get('workflow_job', {})
         labels = workflow_job.get('labels', [])
-        repo_url = payload.get('repository', {}).get('html_url')
         repo_name = payload.get('repository', {}).get('full_name')
-        repo_owner_url = payload.get('repository', {}).get('owner', {}).get('html_url')
         org_name = payload.get('organization', {}).get('login')
         job_id = workflow_job.get('id')
 
@@ -123,8 +121,8 @@ class WebhookService:
                     task_payload = {
                         'job_id': job_id,
                         'template_name': template_name,
-                        'repo_url': repo_url,
-                        'repo_owner_url': repo_owner_url,
+                        'repo_url': payload['repository'].get('html_url'),
+                        'repo_owner_url': payload['repository'].get('owner', {}).get('html_url'),
                         'repo_name': repo_name,
                         'org_name': org_name,
                         'delivery_id': delivery_id,
@@ -144,8 +142,6 @@ class WebhookService:
                     _provisioning_executor().submit(
                         self._provision_in_background,
                         template_name,
-                        repo_url,
-                        repo_owner_url,
                         repo_name,
                         org_name,
                         delivery_id,
@@ -153,8 +149,6 @@ class WebhookService:
                     return {'action': 'accepted', 'runner_name': None}
                 instance_name = self._handle_queued_job(
                     template_name,
-                    repo_url,
-                    repo_owner_url,
                     repo_name,
                     org_name,
                     delivery_id=delivery_id,
@@ -225,7 +219,7 @@ class WebhookService:
             return {'action': 'skipped', 'runner_name': None, 'reason': f'job {status}'}
 
         instance_name = self._handle_queued_job(
-            template_name, repo_url, repo_owner_url, repo_name, org_name, delivery_id=delivery_id, job_id=job_id
+            template_name, repo_name, org_name, delivery_id=delivery_id, job_id=job_id
         )
         if instance_name is None:
             return {'action': 'skipped', 'runner_name': None, 'reason': 'no matching template'}
@@ -234,8 +228,6 @@ class WebhookService:
     def _handle_queued_job(
         self,
         template_name,
-        repo_url,
-        repo_owner_url,
         repo_name,
         org_name,
         delivery_id=None,
@@ -246,41 +238,60 @@ class WebhookService:
         Returns:
             str or None: The name of the created runner instance.
         """
+        if org_name:
+            scope = {'org_name': org_name}
+        elif repo_name:
+            scope = {'repo_name': repo_name}
+        else:
+            logger.error(
+                "Neither repository nor organization found in payload. "
+                "Ignoring job. delivery_id: %s",
+                delivery_id,
+            )
+            return None
+
         try:
-            # Get registration token
-            if org_name:
-                # Create GitHub Actions runner instance for organization
-                token = self.github_client.get_registration_token(
-                    org_name=org_name, delivery_id=delivery_id
-                )
-                return self.gcloud_client.create_runner_instance(
-                    token,
-                    repo_owner_url,
+            template = self.gcloud_client.find_template(template_name)
+            if not template:
+                logger.warning(
+                    "No matching instance template found for label '%s'. "
+                    "Skipping instance creation. delivery_id: %s",
                     template_name,
-                    repo_name,
-                    delivery_id=delivery_id,
-                    **({'job_id': job_id} if job_id is not None else {}),
-                )
-            elif repo_name:
-                # Create GitHub Actions runner instance for repository
-                token = self.github_client.get_registration_token(
-                    repo_name=repo_name, delivery_id=delivery_id
-                )
-                return self.gcloud_client.create_runner_instance(
-                    token,
-                    repo_url,
-                    template_name,
-                    repo_name,
-                    delivery_id=delivery_id,
-                    **({'job_id': job_id} if job_id is not None else {}),
-                )
-            else:
-                logger.error(
-                    "Neither repository nor organization found in payload. "
-                    "Ignoring job. delivery_id: %s",
                     delivery_id,
                 )
                 return None
+            logger.info(
+                "Found matching instance template: %s, delivery_id: %s",
+                template.name,
+                delivery_id,
+            )
+
+            instance_name = self.gcloud_client.new_instance_name(template)
+            jit_config, runner_id = self.github_client.generate_jit_config(
+                instance_name, [template_name], delivery_id=delivery_id, **scope
+            )
+            try:
+                return self.gcloud_client.create_runner_instance(
+                    jit_config,
+                    template,
+                    instance_name,
+                    repo_name,
+                    delivery_id=delivery_id,
+                    runner_label=template_name,
+                    **({'job_id': job_id} if job_id is not None else {}),
+                )
+            except Exception:
+                # Don't leave an orphaned offline runner registration behind.
+                try:
+                    self.github_client.delete_runner(runner_id, delivery_id=delivery_id, **scope)
+                except Exception as cleanup_error:
+                    logger.error(
+                        "Failed to delete runner registration %s: %s, delivery_id: %s",
+                        runner_id,
+                        cleanup_error,
+                        delivery_id,
+                    )
+                raise
 
         except Exception as e:
             logger.error(
@@ -289,14 +300,12 @@ class WebhookService:
             raise
 
     def _provision_in_background(
-        self, template_name, repo_url, repo_owner_url, repo_name, org_name, delivery_id=None
+        self, template_name, repo_name, org_name, delivery_id=None
     ):
         """Create the runner VM off the request thread; a failure is logged, never raised."""
         try:
             instance_name = self._handle_queued_job(
                 template_name,
-                repo_url,
-                repo_owner_url,
                 repo_name,
                 org_name,
                 delivery_id=delivery_id,

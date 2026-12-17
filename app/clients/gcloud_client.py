@@ -170,7 +170,6 @@ class GCloudClient:
         """Initialize GCloudClient with project and zone configuration."""
         self.project_id = os.environ.get('GOOGLE_CLOUD_PROJECT')
         self.zone = os.environ.get('GOOGLE_CLOUD_ZONE', 'us-central1-a')
-        self.github_runner_group = os.environ.get('GITHUB_RUNNER_GROUP', '').strip()
         self.region = '-'.join(self.zone.split('-')[:-1])
         self.insert_timeout = int(os.environ.get('GCE_INSERT_TIMEOUT_SECONDS', DEFAULT_INSERT_TIMEOUT_SECONDS))
 
@@ -225,7 +224,7 @@ class GCloudClient:
             )
         return zones
 
-    def _get_template_name(self, template_name):
+    def find_template(self, template_name):
         """
         Find a matching instance template by name prefix.
 
@@ -250,57 +249,44 @@ class GCloudClient:
         except Exception:
             return None
 
+    @staticmethod
+    def new_instance_name(template):
+        """Return a fresh runner/instance name for the given template."""
+        # Name must start with a lowercase letter followed by up to 62 lowercase letters,
+        # numbers, or hyphens, and cannot end with a hyphen.
+        instance_uuid = uuid.uuid4().hex[:16]
+        if template.name.startswith("dependabot"):
+            return f"gcp-runner-dependabot-{instance_uuid}"
+        return f"gcp-runner-{instance_uuid}"
+
     def create_runner_instance(
         self,
-        registration_token,
-        repo_url,
-        template_name,
+        jit_config,
+        template,
+        instance_name,
         instance_label=None,
         delivery_id=None,
         job_id=None,
+        runner_label=None,
     ):
         """
         Create a new GCE instance for a GitHub Actions runner.
 
         Args:
-            registration_token (str): The GitHub Actions runner registration token.
-            repo_url (str): The URL of the repository or organization.
-            template_name (str): The name of the instance template to use.
+            jit_config (str): The encoded single-use JIT runner configuration.
+            template (google.cloud.compute_v1.InstanceTemplate): Template from find_template().
+            instance_name (str): Instance name; must equal the runner name in the JIT config.
             instance_label (str): Label to add to the Instance for Cost Tracking.
             delivery_id (str): The GitHub webhook delivery ID for log correlation.
+            runner_label (str): The job's gcp-* label, used for the gha-runner cost label.
 
         Returns:
             str: The name of the created instance.
         """
-        instance_template_resource = self._get_template_name(template_name)
-        if instance_template_resource:
-            logger.info(
-                "Found matching instance template: %s, delivery_id: %s",
-                instance_template_resource.name,
-                delivery_id,
-            )
-        else:
-            logger.warning(
-                "No matching instance template found for label '%s' in region %s. "
-                "Skipping instance creation. delivery_id: %s",
-                template_name,
-                self.region,
-                delivery_id,
-            )
-            return None
-
-        # Name must start with a lowercase letter followed by up to 62 lowercase letters,
-        # numbers, or hyphens, and cannot end with a hyphen.
-        instance_uuid = uuid.uuid4().hex[:16]
-        if instance_template_resource.name.startswith("dependabot"):
-            instance_name = f"gcp-runner-dependabot-{instance_uuid}"
-        else:
-            instance_name = f"gcp-runner-{instance_uuid}"
-
         logger.info(
             "Creating GCE instance %s with template %s, delivery_id: %s",
             instance_name,
-            instance_template_resource.self_link,
+            template.self_link,
             delivery_id,
         )
 
@@ -314,29 +300,17 @@ class GCloudClient:
             labels = {
                 "gha-owner": owner.lower(),
                 "gha-repo": repo.lower(),
-                "gha-runner": template_name
+                "gha-runner": runner_label or template.name
             }
         if job_id is not None:
             # Lets a retried provisioning task see that this job already has a VM.
             labels[JOB_LABEL] = str(int(job_id))
 
-        # Set metadata (startup script) - use shlex.quote to prevent command injection
-        runner_group_flag = ""
-        if self.github_runner_group:
-            runner_group_flag = f" --runnergroup {shlex.quote(self.github_runner_group)}"
-
+        # Set metadata (startup script) - use shlex.quote to prevent command injection.
+        # The JIT config registers exactly one ephemeral runner; name, labels and group are baked in.
         startup_script = (
             "cd /actions-runner && "
-            f"sudo -u runner ./config.sh --url {shlex.quote(repo_url)} "
-            f"--token {shlex.quote(registration_token)} "
-            f"--name {shlex.quote(instance_name)} "
-            f"--labels {shlex.quote(template_name)} "
-            f"{runner_group_flag} "
-            "--ephemeral "
-            "--unattended "
-            "--no-default-labels "
-            "--disableupdate && "
-            "sudo -u runner ./run.sh"
+            f"sudo -u runner ./run.sh --jitconfig {shlex.quote(jit_config)}"
         )
         metadata = compute_v1.Metadata()
         metadata.items = [
@@ -348,9 +322,9 @@ class GCloudClient:
 
         # Spot templates get a second rung: the same zones again as on-demand VMs, so a Spot
         # stockout across the region still yields a runner.
-        rungs = [('spot' if is_spot(instance_template_resource) else 'standard', None)]
+        rungs = [('spot' if is_spot(template) else 'standard', None)]
         if rungs[0][0] == 'spot' and os.environ.get(SPOT_FALLBACK_ENV, 'true').lower() != 'false':
-            rungs.append(('standard', standard_scheduling(instance_template_resource)))
+            rungs.append(('standard', standard_scheduling(template)))
 
         capacity_failures = []
         for provisioning, scheduling in rungs:
@@ -365,7 +339,7 @@ class GCloudClient:
             labels[PROVISIONING_LABEL] = provisioning
             try:
                 zone = self._insert_across_zones(
-                    instance_resource, instance_template_resource, labels, instance_name, delivery_id
+                    instance_resource, template, labels, instance_name, delivery_id
                 )
             except ZoneCapacityError as e:
                 capacity_failures.extend(getattr(e, 'failures', [e]))
@@ -375,7 +349,7 @@ class GCloudClient:
                 instance_name,
                 zone,
                 provisioning,
-                instance_template_resource.name,
+                template.name,
                 delivery_id,
             )
             return instance_name

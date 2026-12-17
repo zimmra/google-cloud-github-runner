@@ -87,7 +87,7 @@ class TestWebhookHandoff:
 
     def test_enqueue_failure_falls_back_to_direct_provisioning(self, gh, gc, queue_env, monkeypatch):
         monkeypatch.delenv('ASYNC_PROVISIONING', raising=False)
-        gh.return_value.get_registration_token.return_value = 'tok'
+        gh.return_value.generate_jit_config.return_value = ('jit', 31)
         gc.return_value.create_runner_instance.return_value = 'gcp-runner-x'
         with patch.object(TasksClient, 'enqueue_provision', side_effect=RuntimeError('queue down')):
             result = WebhookService().handle_workflow_job(QUEUED_PAYLOAD, delivery_id='d-1')
@@ -100,13 +100,15 @@ class TestProvisionFromTask:
     def test_creates_the_vm_labelled_with_the_job(self, gh, gc):
         gc.return_value.find_live_instance_for_job.return_value = None
         gh.return_value.get_workflow_job_status.return_value = 'queued'
-        gh.return_value.get_registration_token.return_value = 'tok'
+        gh.return_value.generate_jit_config.return_value = ('jit', 31)
         gc.return_value.create_runner_instance.return_value = 'gcp-runner-x'
 
         result = WebhookService().provision_from_task(dict(TASK_BODY))
 
         assert result['action'] == 'created'
-        gh.return_value.get_registration_token.assert_called_once_with(org_name='acme', delivery_id='d-1')
+        gh.return_value.generate_jit_config.assert_called_once_with(
+            gc.return_value.new_instance_name.return_value, [TASK_BODY['template_name']], org_name='acme', delivery_id='d-1'
+        )
         assert gc.return_value.create_runner_instance.call_args.kwargs['job_id'] == 4242
 
     def test_skips_a_job_that_already_has_a_vm(self, gh, gc):
@@ -126,7 +128,7 @@ class TestProvisionFromTask:
     def test_unreadable_job_status_still_provisions(self, gh, gc):
         gc.return_value.find_live_instance_for_job.return_value = None
         gh.return_value.get_workflow_job_status.side_effect = RuntimeError('GitHub down')
-        gh.return_value.get_registration_token.return_value = 'tok'
+        gh.return_value.generate_jit_config.return_value = ('jit', 31)
         gc.return_value.create_runner_instance.return_value = 'gcp-runner-x'
         assert WebhookService().provision_from_task(dict(TASK_BODY))['action'] == 'created'
 

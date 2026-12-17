@@ -88,7 +88,7 @@ class TestZoneFallback:
 
         with caplog.at_level(logging.INFO, logger='app.clients.gcloud_client'):
             name = client.create_runner_instance(
-                'tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04', 'o/r', delivery_id='d-fb'
+                'jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test', 'o/r', delivery_id='d-fb'
             )
 
         assert name.startswith('gcp-runner-')
@@ -108,7 +108,7 @@ class TestZoneFallback:
 
         with caplog.at_level(logging.ERROR, logger='app.clients.gcloud_client'):
             with pytest.raises(ZoneCapacityError) as excinfo:
-                client.create_runner_instance('tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04',
+                client.create_runner_instance('jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test',
                                               delivery_id='d-all')
 
         assert _inserted_zones(instances) == ['us-central1-b', 'us-central1-a', 'us-central1-c', 'us-central1-f']
@@ -124,7 +124,7 @@ class TestZoneFallback:
         client = GCloudClient()
 
         with pytest.raises(InstanceCreationError):
-            client.create_runner_instance('tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04')
+            client.create_runner_instance('jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test')
 
         assert _inserted_zones(instances) == ['us-central1-b']
 
@@ -133,7 +133,7 @@ class TestZoneFallback:
         instances.insert.side_effect = [_ok_operation()]
         client = GCloudClient()
 
-        client.create_runner_instance('tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04')
+        client.create_runner_instance('jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test')
 
         assert _inserted_zones(instances) == ['us-central1-b']
         resource = instances.insert.call_args_list[0].kwargs['request'].instance_resource

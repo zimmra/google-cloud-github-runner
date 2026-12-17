@@ -106,7 +106,7 @@ class TestOperationWait:
 
         with caplog.at_level(logging.INFO, logger='app.clients.gcloud_client'):
             with pytest.raises(ZoneCapacityError) as excinfo:
-                client.create_runner_instance('tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04',
+                client.create_runner_instance('jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test',
                                               delivery_id='d-1')
 
         assert excinfo.value.code == 'ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS'
@@ -121,7 +121,7 @@ class TestOperationWait:
 
         with caplog.at_level(logging.ERROR, logger='app.clients.gcloud_client'):
             with pytest.raises(InstanceCreationError) as excinfo:
-                client.create_runner_instance('tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04',
+                client.create_runner_instance('jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test',
                                               delivery_id='d-2')
 
         assert not isinstance(excinfo.value, ZoneCapacityError)
@@ -142,7 +142,7 @@ class TestOperationWait:
 
         with caplog.at_level(logging.ERROR, logger='app.clients.gcloud_client'):
             with pytest.raises(InstanceCreationError) as excinfo:
-                client.create_runner_instance('tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04',
+                client.create_runner_instance('jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test',
                                               delivery_id='d-3')
 
         assert not isinstance(excinfo.value, ZoneCapacityError)
@@ -160,7 +160,7 @@ class TestOperationWait:
         instances.insert.return_value = operation
         client = GCloudClient()
 
-        name = client.create_runner_instance('tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04')
+        name = client.create_runner_instance('jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test')
 
         assert name.startswith('gcp-runner-')
         operation.result.assert_called_once_with(timeout=45)
@@ -175,7 +175,7 @@ class TestOperationWait:
         client = GCloudClient()
 
         with pytest.raises(InstanceCreationError, match='boom'):
-            client.create_runner_instance('tok', 'https://github.com/o/r', 'gcp-ubuntu-24.04')
+            client.create_runner_instance('jit', client.find_template('gcp-ubuntu-24.04'), 'gcp-runner-test')
 
 
 class TestClassifyOperationErrors:
