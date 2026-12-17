@@ -343,8 +343,16 @@ redelivered webhook cannot create a second VM, and answers GitHub at once. The q
 manager's `/tasks/provision` route with an OIDC token for the `github-runners-provisioner` service
 account, which the route verifies.
 
-- Each attempt first checks that the job still needs a VM: a job that is no longer queued, or that
-  already has a live VM (`gha-job-id` label), is skipped.
+- The initial task checks GitHub job status and the VM's `gha-job-id` label before creating a
+  runner. A failed status request is retried. Each VM receives a single-use JIT configuration.
+- GitHub can give that VM to another job. After provisioning, the same queue checks the original
+  job three minutes later. If still queued, it checks the matching pool across zones and waits for
+  idle or starting runners. When all usable runners are busy or gone, it rechecks the job and
+  requests a replacement. The `gha-check` label records which check created it.
+- Checks stop once the job leaves the queue. Each job gets at most 20 checks at three-minute
+  intervals, with at most two stale offline VMs for that job before replacements pause. Look for
+  `Runner checks exhausted` in the manager logs if demand persists. No scheduler is needed.
+  A job whose webhook never reaches the manager cannot start this recovery process.
 - Stockouts and quota errors answer `503`, and the queue retries with backoff (15 s up to 2 min)
   for `github_runners_provision_retry_seconds` (default one hour). A burst larger than the quota
   waits for VMs to finish instead of leaving jobs queued for good.

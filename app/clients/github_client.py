@@ -101,6 +101,24 @@ class GitHubClient:
         response.raise_for_status()
         return response.json().get('status')
 
+    def pool_runners(self, template_name, org_name, repo_name):
+        """Look up actual runner availability in the same registration scope."""
+        url = f"{self._actions_url(org_name, repo_name)}/runners"
+        headers = self._api_headers()
+        runners = {}
+        page = 1
+        while True:
+            response = requests.get(url, headers=headers, params={'per_page': 100, 'page': page},
+                                    timeout=REQUEST_TIMEOUT)
+            response.raise_for_status()
+            batch = response.json()['runners']
+            for runner in batch:
+                if any(label['name'] == template_name for label in runner['labels']):
+                    runners[runner['name']] = runner
+            if len(batch) < 100:
+                return runners
+            page += 1
+
     def _api_headers(self):
         """Return headers authenticated with an installation access token."""
         return {

@@ -194,9 +194,8 @@ class TestGCloudClient:
         mock_compute.RegionInstanceTemplatesClient.return_value = mock_templates_client
 
         client = GCloudClient()
-        result = client.find_template('any-template')
-
-        assert result is None
+        with pytest.raises(Exception, match="API Error"):
+            client.find_template('any-template')
 
 
 class TestGCloudClientDeliveryIdLogging:

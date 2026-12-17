@@ -2,6 +2,7 @@
 Google Cloud Client for managing GCE instances.
 """
 import concurrent.futures
+from datetime import datetime, timezone
 import logging
 import os
 import re
@@ -56,6 +57,10 @@ SPOT_FALLBACK_ENV = 'GCE_SPOT_FALLBACK_STANDARD'
 
 class InstanceCreationError(Exception):
     """The instances.insert operation did not succeed. Never swallowed."""
+
+
+class InsertPending(InstanceCreationError):
+    """An insert timed out but its VM may still need its JIT registration."""
 
 
 class ZoneCapacityError(InstanceCreationError):
@@ -239,15 +244,11 @@ class GCloudClient:
         # logger.info(f"Prefix: {prefix}")
         # Create regex pattern: prefix followed by dash, at least 12 digits, and optional alphanumeric characters
         pattern = re.compile(f"^{re.escape(prefix)}-\\d{{14,}}[a-z0-9]*$")
-        try:
-            # List all templates to find one that matches the pattern
-            for template in self.instance_templates_client.list(project=self.project_id, region=self.region):
-                # logger.info(f"Template: {template.name}")
-                if pattern.match(template.name):
-                    return template
-            return None
-        except Exception:
-            return None
+        # A failed list must be retried, unlike a label with no matching template.
+        for template in self.instance_templates_client.list(project=self.project_id, region=self.region):
+            if pattern.match(template.name):
+                return template
+        return None
 
     @staticmethod
     def new_instance_name(template):
@@ -268,6 +269,7 @@ class GCloudClient:
         delivery_id=None,
         job_id=None,
         runner_label=None,
+        check=0,
     ):
         """
         Create a new GCE instance for a GitHub Actions runner.
@@ -305,6 +307,8 @@ class GCloudClient:
         if job_id is not None:
             # Lets a retried provisioning task see that this job already has a VM.
             labels[JOB_LABEL] = str(int(job_id))
+            if check:
+                labels['gha-check'] = str(check)
 
         # Set metadata (startup script) - use shlex.quote to prevent command injection.
         # The JIT config registers exactly one ephemeral runner; name, labels and group are baked in.
@@ -465,7 +469,7 @@ class GCloudClient:
                 f"{self.insert_timeout}s (operation {getattr(operation, 'name', '?')}); not retrying"
             )
             logger.error("%s, delivery_id: %s", message, delivery_id)
-            raise InstanceCreationError(message)
+            raise InsertPending(message)
         except gapi_exceptions.GoogleAPICallError as e:
             errors = self._operation_errors(operation)
             retry_elsewhere, summary = classify_operation_errors(errors)
@@ -552,6 +556,21 @@ class GCloudClient:
                     zone = str(getattr(instance, 'zone', '') or '').rstrip('/').split('/')[-1]
                     return zone or str(zone_key).split('/')[-1]
         return None
+
+    def live_pool(self, template_name, org_name, repo_name):
+        """Return live runner VMs for the template and registration scope, across fallback zones."""
+        owner, repo = repo_name.lower().split('/')
+        request = compute_v1.AggregatedListInstancesRequest(project=self.project_id)
+        now = datetime.now(timezone.utc)
+        for _, scoped in self.instance_client.aggregated_list(request=request):
+            for vm in scoped.instances:
+                labels = vm.labels
+                if (vm.status not in LIVE_STATUSES or not vm.name.startswith('gcp-runner-')
+                        or labels.get('gha-owner') != owner or labels.get('gha-runner') != template_name
+                        or (not org_name and labels.get('gha-repo') != repo)):
+                    continue
+                age = (now - datetime.fromisoformat(vm.creation_timestamp)).total_seconds()
+                yield vm.name, labels.get(JOB_LABEL), labels.get('gha-check'), age
 
     def find_live_instance_for_job(self, job_id):
         """

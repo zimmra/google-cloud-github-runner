@@ -5,6 +5,7 @@ The webhook enqueues instead of creating the VM itself, so it answers GitHub wel
 10 second delivery timeout, a redelivery cannot provision twice (the task name is the job id),
 and capacity or quota errors are retried by the queue with backoff. Adapted from upstream PR #95.
 """
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from google.api_core import exceptions as gapi_exceptions
 
 logger = logging.getLogger(__name__)
 
+CHECK_DELAY_SECONDS = 180
 TASK_NAME_PREFIX = 'job-'
 PROVISION_PATH = '/tasks/provision'
 # Longest a single attempt may run before Cloud Tasks retries it (max 30 min): an attempt waits on
@@ -52,6 +54,11 @@ class TasksClient:
     def task_id_for(job_id):
         return f"{TASK_NAME_PREFIX}{job_id}"
 
+    def enqueue_check(self, payload):
+        """A distinct name per check makes retries safe even after Cloud Tasks tombstones job-<id>."""
+        check = payload.get('check', 0) + 1
+        return self.enqueue_provision({**payload, 'check': check}, payload['job_id'], payload.get('delivery_id'))
+
     def enqueue_provision(self, payload, job_id, delivery_id=None):
         """
         Enqueue one provisioning task for ``job_id`` carrying ``payload`` (a JSON-serialisable dict).
@@ -68,8 +75,14 @@ class TasksClient:
             raise RuntimeError('PROVISION_QUEUE, MANAGER_URL and PROVISION_INVOKER_EMAIL must be set to enqueue')
         from google.cloud import tasks_v2
         from google.protobuf import duration_pb2
+        task_id = self.task_id_for(job_id)
+        schedule_time = None
+        if payload.get('check'):
+            task_id += f"-check-{payload['check']}"
+            schedule_time = datetime.now(timezone.utc) + timedelta(seconds=CHECK_DELAY_SECONDS)
         task = tasks_v2.Task(
-            name=f"{self.queue}/tasks/{self.task_id_for(job_id)}",
+            name=f"{self.queue}/tasks/{task_id}",
+            schedule_time=schedule_time,
             dispatch_deadline=duration_pb2.Duration(seconds=DISPATCH_DEADLINE_SECONDS),
             http_request=tasks_v2.HttpRequest(
                 http_method=tasks_v2.HttpMethod.POST,

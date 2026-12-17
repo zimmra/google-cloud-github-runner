@@ -7,8 +7,15 @@ import os
 import re
 import threading
 from app.clients import GitHubClient, GCloudClient, TasksClient
+from app.clients.gcloud_client import InsertPending
+from app.clients.tasks_client import CHECK_DELAY_SECONDS
 
 logger = logging.getLogger(__name__)
+
+# One delayed check per provisioned job, for up to an hour. Stop a broken image from
+# accumulating offline VMs even if the original job never starts.
+MAX_CHECKS = 20
+MAX_OFFLINE_PER_JOB = 2
 
 REPO_URL_PATTERN = re.compile(r'^https://github\.com/[\w\-\.]+/[\w\-\.]+$')
 OWNER_URL_PATTERN = re.compile(r'^https://github\.com/[\w\-\.]+$')
@@ -176,16 +183,8 @@ class WebhookService:
         """
         Create the runner VM for one queued job, as asked by a Cloud Tasks task.
 
-        Every attempt (the first and each retry) first checks that the job still needs a VM: a job
-        that is no longer queued, or that already has a live VM, is skipped. So retries after a
-        stockout, a quota error or a timed-out wait never leave a second runner behind.
-
-        Returns:
-            dict: {'action': 'created' | 'skipped', 'runner_name': str or None, 'reason': str}.
-
-        Raises:
-            ValueError: the payload is malformed (not worth retrying).
-            ZoneCapacityError, QuotaExceededError, InstanceCreationError, Exception: retry later.
+        Successful inserts schedule a check for the requesting job. GitHub may assign
+        the new runner to any matching job, including one from a different run.
         """
         job_id = payload.get('job_id')
         template_name = payload.get('template_name')
@@ -203,27 +202,67 @@ class WebhookService:
         if repo_owner_url and not OWNER_URL_PATTERN.match(repo_owner_url):
             raise ValueError("Invalid repository owner URL format")
 
-        existing = self.gcloud_client.find_live_instance_for_job(job_id)
-        if existing:
-            logger.info("Job %s already has VM %s; skipping, delivery_id: %s", job_id, existing, delivery_id)
-            return {'action': 'skipped', 'runner_name': existing, 'reason': 'vm exists'}
-        try:
-            status = self.github_client.get_workflow_job_status(repo_name, job_id)
-        except Exception as e:
-            # Unknown is not "done": provisioning a runner nobody uses costs less than a stuck job.
-            logger.warning("Could not read job %s status (%s); provisioning anyway, delivery_id: %s",
-                           job_id, e, delivery_id)
-            status = 'queued'
+        if org_name and org_name.lower() != repo_name.split('/')[0].lower():
+            raise ValueError("Organization does not match repository")
+        check = payload.get('check', 0)
+        if type(check) is not int or not 0 <= check <= MAX_CHECKS:
+            raise ValueError("Invalid check number")
+
+        result = self._ensure_runner(job_id, template_name, repo_name, org_name, delivery_id, check)
+        if self.tasks_client.enabled and result['action'] in ('created', 'waiting'):
+            if check < MAX_CHECKS:
+                self.tasks_client.enqueue_check(payload)
+            else:
+                logger.error("Runner checks exhausted for job %s, delivery_id: %s", job_id, delivery_id)
+        return result
+
+    def _ensure_runner(self, job_id, template_name, repo_name, org_name, delivery_id, check):
+        # Let Cloud Tasks retry GitHub outages. An unknown status cannot justify another VM.
+        status = self.github_client.get_workflow_job_status(repo_name, job_id)
         if status != 'queued':
             logger.info("Job %s is %s, no longer queued; skipping, delivery_id: %s", job_id, status, delivery_id)
             return {'action': 'skipped', 'runner_name': None, 'reason': f'job {status}'}
 
+        if check:
+            reason = self._wait_reason(job_id, template_name, repo_name, org_name, check)
+            if reason:
+                logger.info("Job %s check %s waiting: %s", job_id, check, reason)
+                return {'action': 'waiting', 'runner_name': None, 'reason': reason}
+            # Recheck after listing the pool so a job assigned during the scan is left alone.
+            if self.github_client.get_workflow_job_status(repo_name, job_id) != 'queued':
+                return {'action': 'skipped', 'runner_name': None, 'reason': 'no longer queued'}
+            logger.warning("Replacing missing capacity for queued job %s on %s, check %s", job_id, template_name, check)
+        else:
+            existing = self.gcloud_client.find_live_instance_for_job(job_id)
+            if existing:
+                return {'action': 'waiting', 'runner_name': existing, 'reason': 'vm exists'}
+
         instance_name = self._handle_queued_job(
-            template_name, repo_name, org_name, delivery_id=delivery_id, job_id=job_id
+            template_name, repo_name, org_name, delivery_id=delivery_id, job_id=job_id, check=check
         )
         if instance_name is None:
             return {'action': 'skipped', 'runner_name': None, 'reason': 'no matching template'}
         return {'action': 'created', 'runner_name': instance_name, 'reason': ''}
+
+    def _wait_reason(self, job_id, template_name, repo_name, org_name, check):
+        """Only replace a missing slot. A busy VM cannot serve a second job, whatever its original label."""
+        runners = self.github_client.pool_runners(template_name, org_name, repo_name)
+        offline = 0
+        for name, origin, generation, age in self.gcloud_client.live_pool(template_name, org_name, repo_name):
+            if origin == str(job_id) and generation is not None and int(generation) >= check:
+                return 'already replaced'
+            runner = runners.get(name)
+            if runner and runner['busy']:
+                continue
+            if runner and runner['status'] == 'online':
+                return 'idle runner'
+            if age < CHECK_DELAY_SECONDS:
+                return 'runner starting'
+            if origin == str(job_id):
+                offline += 1
+        if offline >= MAX_OFFLINE_PER_JOB:
+            return 'offline runner limit'
+        return None
 
     def _handle_queued_job(
         self,
@@ -232,6 +271,7 @@ class WebhookService:
         org_name,
         delivery_id=None,
         job_id=None,
+        check=0,
     ):
         """Handle queued workflow job.
 
@@ -279,7 +319,11 @@ class WebhookService:
                     delivery_id=delivery_id,
                     runner_label=template_name,
                     **({'job_id': job_id} if job_id is not None else {}),
+                    **({'check': check} if check else {}),
                 )
+            except InsertPending:
+                # The queue will check for the VM before retrying. Its registration must remain usable.
+                raise
             except Exception:
                 # Don't leave an orphaned offline runner registration behind.
                 try:
