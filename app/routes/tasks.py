@@ -5,6 +5,7 @@ import logging
 import os
 from flask import Blueprint, request, jsonify
 from app.clients.gcloud_client import InstanceCreationError, QuotaExceededError, ZoneCapacityError
+from app.clients.github_client import JobStatusUnavailable
 from app.services import WebhookService
 from app.utils.security import verify_google_oidc_token
 
@@ -41,6 +42,9 @@ def provision():
     )
     try:
         result = WebhookService().provision_from_task(payload)
+    except JobStatusUnavailable as e:
+        logger.warning("GitHub status unavailable for job %s (%s), retrying task", job_id, e)
+        return jsonify({'status': 'retry', 'reason': 'job status unavailable'}), 503
     except ValueError as e:
         logger.error("Provisioning task for job %s rejected: %s", job_id, e)
         return jsonify({'status': 'skipped', 'job_id': job_id}), 200

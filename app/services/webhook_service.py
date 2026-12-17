@@ -8,6 +8,7 @@ import re
 import threading
 from app.clients import GitHubClient, GCloudClient, TasksClient
 from app.clients.gcloud_client import InsertPending
+from app.clients.github_client import JobStatusUnavailable
 from app.clients.tasks_client import CHECK_DELAY_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -216,9 +217,17 @@ class WebhookService:
                 logger.error("Runner checks exhausted for job %s, delivery_id: %s", job_id, delivery_id)
         return result
 
-    def _ensure_runner(self, job_id, template_name, repo_name, org_name, delivery_id, check):
-        # Let Cloud Tasks retry GitHub outages. An unknown status cannot justify another VM.
+    def _confirmed_job_status(self, repo_name, job_id):
+        # A queued webhook can arrive before the job is visible to the REST API.
         status = self.github_client.get_workflow_job_status(repo_name, job_id)
+        if status is None:
+            raise JobStatusUnavailable("HTTP 404")
+        if status not in ('queued', 'in_progress', 'completed'):
+            raise JobStatusUnavailable("missing or invalid status")
+        return status
+
+    def _ensure_runner(self, job_id, template_name, repo_name, org_name, delivery_id, check):
+        status = self._confirmed_job_status(repo_name, job_id)
         if status != 'queued':
             logger.info("Job %s is %s, no longer queued; skipping, delivery_id: %s", job_id, status, delivery_id)
             return {'action': 'skipped', 'runner_name': None, 'reason': f'job {status}'}
@@ -229,7 +238,7 @@ class WebhookService:
                 logger.info("Job %s check %s waiting: %s", job_id, check, reason)
                 return {'action': 'waiting', 'runner_name': None, 'reason': reason}
             # Recheck after listing the pool so a job assigned during the scan is left alone.
-            if self.github_client.get_workflow_job_status(repo_name, job_id) != 'queued':
+            if self._confirmed_job_status(repo_name, job_id) != 'queued':
                 return {'action': 'skipped', 'runner_name': None, 'reason': 'no longer queued'}
             logger.warning("Replacing missing capacity for queued job %s on %s, check %s", job_id, template_name, check)
         else:

@@ -13,6 +13,10 @@ DEFAULT_RUNNER_GROUP_ID = 1  # GitHub's built-in "Default" runner group
 logger = logging.getLogger(__name__)
 
 
+class JobStatusUnavailable(Exception):
+    """GitHub did not supply a usable workflow job status. Retry the current task."""
+
+
 class GitHubClient:
     """Client for authenticated interactions with the GitHub API as a GitHub App."""
 
@@ -91,6 +95,7 @@ class GitHubClient:
 
         Raises:
             requests.HTTPError: any other failed response.
+            JobStatusUnavailable: malformed job data.
         """
         # https://docs.github.com/en/rest/actions/workflow-jobs#get-a-job-for-a-workflow-run
         headers = self._api_headers()
@@ -99,7 +104,15 @@ class GitHubClient:
         if response.status_code == 404:
             return None
         response.raise_for_status()
-        return response.json().get('status')
+        try:
+            data = response.json()
+        except ValueError:
+            # The route treats ValueError as a bad task payload and acknowledges it.
+            raise JobStatusUnavailable("malformed JSON") from None
+        status = data.get('status') if isinstance(data, dict) else None
+        if not isinstance(status, str) or not status:
+            raise JobStatusUnavailable("missing or invalid status")
+        return status
 
     def pool_runners(self, template_name, org_name, repo_name):
         """Look up actual runner availability in the same registration scope."""
