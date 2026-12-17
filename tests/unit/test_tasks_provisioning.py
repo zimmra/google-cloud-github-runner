@@ -118,7 +118,7 @@ class TestProvisionFromTask:
         assert result == {'action': 'waiting', 'runner_name': 'gcp-runner-old', 'reason': 'vm exists'}
         gc.return_value.create_runner_instance.assert_not_called()
 
-    @pytest.mark.parametrize('status', ['in_progress', 'completed', None])
+    @pytest.mark.parametrize('status', ['in_progress', 'completed'])
     def test_skips_a_job_that_is_no_longer_queued(self, gh, gc, status):
         gc.return_value.find_live_instance_for_job.return_value = None
         gh.return_value.get_workflow_job_status.return_value = status
@@ -217,6 +217,76 @@ class TestProvisionRoute:
     @patch('app.routes.tasks.verify_google_oidc_token', return_value=({'email': INVOKER}, ''))
     def test_non_object_body_is_not_retried(self, verify, client):
         assert self._post(client, body=[1, 2]).status_code == 200
+
+    @pytest.mark.parametrize('next_status', ['queued', 'completed'])
+    @patch('app.routes.tasks.verify_google_oidc_token', return_value=({'email': INVOKER}, ''))
+    @patch('app.services.webhook_service.GCloudClient')
+    @patch('app.services.webhook_service.GitHubClient')
+    def test_unknown_job_retries_then_obeys_confirmed_status(self, gh, gc, verify, client, queue_env, next_status):
+        gh.return_value.get_workflow_job_status.side_effect = [None, next_status]
+        gh.return_value.generate_jit_config.return_value = ('jit', 31)
+        gc.return_value.find_live_instance_for_job.return_value = None
+        gc.return_value.create_runner_instance.return_value = 'gcp-runner-test'
+        with patch.object(TasksClient, 'enqueue_check') as enqueue:
+            first = self._post(client)
+            assert first.status_code == 503 and first.json['status'] == 'retry'
+            gh.return_value.generate_jit_config.assert_not_called()
+            gc.return_value.create_runner_instance.assert_not_called()
+            enqueue.assert_not_called()
+
+            second = self._post(client)
+            assert second.status_code == 200
+            if next_status == 'queued':
+                assert second.json['action'] == 'created'
+                gc.return_value.create_runner_instance.assert_called_once()
+                enqueue.assert_called_once_with(TASK_BODY)
+            else:
+                assert second.json['action'] == 'skipped'
+                gh.return_value.generate_jit_config.assert_not_called()
+                gc.return_value.create_runner_instance.assert_not_called()
+                enqueue.assert_not_called()
+
+    @patch('app.routes.tasks.verify_google_oidc_token', return_value=({'email': INVOKER}, ''))
+    @patch('app.services.webhook_service.GCloudClient')
+    @patch('app.services.webhook_service.GitHubClient')
+    def test_unknown_status_after_pool_scan_retries_same_check(self, gh, gc, verify, client, queue_env):
+        gh.return_value.get_workflow_job_status.side_effect = ['queued', None, 'queued', 'queued']
+        gh.return_value.generate_jit_config.return_value = ('jit', 31)
+        gc.return_value.live_pool.return_value = []
+        gc.return_value.create_runner_instance.return_value = 'gcp-runner-test'
+        check = dict(TASK_BODY, check=1)
+        with patch.object(TasksClient, 'enqueue_check') as enqueue:
+            assert self._post(client, check).status_code == 503
+            gh.return_value.generate_jit_config.assert_not_called()
+            gc.return_value.create_runner_instance.assert_not_called()
+            enqueue.assert_not_called()
+            assert self._post(client, check).json['action'] == 'created'
+            gc.return_value.create_runner_instance.assert_called_once()
+            assert gc.return_value.create_runner_instance.call_args.kwargs['check'] == 1
+            enqueue.assert_called_once_with(check)
+
+    @pytest.mark.parametrize('code,body,reason', [
+        (404, {}, 'HTTP 404'),
+        (200, {}, 'missing or invalid status'),
+        (200, {'status': None}, 'missing or invalid status'),
+        (200, {'status': 'unexpected'}, 'missing or invalid status'),
+        (200, [], 'missing or invalid status'),
+        (200, ValueError('private response'), 'malformed JSON'),
+    ])
+    @patch('app.routes.tasks.verify_google_oidc_token', return_value=({'email': INVOKER}, ''))
+    @patch('app.services.webhook_service.GCloudClient')
+    @patch('app.clients.github_client.GitHubClient.get_installation_access_token', return_value='inst')
+    @patch('app.clients.github_client.requests.get')
+    def test_status_lookup_failures_are_retryable(self, get, token, gc, verify, client, caplog, code, body, reason):
+        get.return_value.status_code = code
+        if isinstance(body, Exception):
+            get.return_value.json.side_effect = body
+        else:
+            get.return_value.json.return_value = body
+        response = self._post(client)
+        assert response.status_code == 503 and response.json['status'] == 'retry'
+        assert reason in caplog.text and 'private response' not in caplog.text
+        gc.return_value.create_runner_instance.assert_not_called()
 
 
 class TestJobLookups:

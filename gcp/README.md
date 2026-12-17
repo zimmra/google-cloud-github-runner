@@ -344,7 +344,10 @@ manager's `/tasks/provision` route with an OIDC token for the `github-runners-pr
 account, which the route verifies.
 
 - The initial task checks GitHub job status and the VM's `gha-job-id` label before creating a
-  runner. A failed status request is retried. Each VM receives a single-use JIT configuration.
+  runner. Each VM receives a single-use JIT configuration.
+- If GitHub returns 404, malformed job data or an unrecognized status at either lookup, the
+  manager returns HTTP 503. Cloud Tasks retries the same request with backoff. Only a confirmed
+  `queued` job can start a VM. Running and completed jobs end the task.
 - GitHub can give that VM to another job. After provisioning, the same queue checks the original
   job three minutes later. If still queued, it checks the matching pool across zones and waits for
   idle or starting runners. When all usable runners are busy or gone, it rechecks the job and
