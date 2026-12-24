@@ -10,6 +10,7 @@ from app.clients import GitHubClient, GCloudClient, TasksClient
 from app.clients.gcloud_client import InsertPending
 from app.clients.github_client import JobStatusUnavailable
 from app.clients.tasks_client import CHECK_DELAY_SECONDS
+from app.services.quota_backlog import backlog
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +175,7 @@ class WebhookService:
         # https://docs.github.com/en/webhooks/webhook-events-and-payloads?actionType=completed#workflow_job
         elif action == 'completed':
             runner_name = self._handle_completed_job(
-                workflow_job, delivery_id=delivery_id
+                workflow_job, delivery_id=delivery_id, repo_name=repo_name, org_name=org_name
             )
             return {'action': 'deleted', 'runner_name': runner_name}
 
@@ -187,13 +188,14 @@ class WebhookService:
         Successful inserts schedule a check for the requesting job. GitHub may assign
         the new runner to any matching job, including one from a different run.
         """
+        if 'released_runner' in payload:
+            return self._on_release(payload['released_runner'])
         job_id = payload.get('job_id')
         template_name = payload.get('template_name')
         repo_url = payload.get('repo_url')
         repo_owner_url = payload.get('repo_owner_url')
         repo_name = payload.get('repo_name')
         org_name = payload.get('org_name')
-        delivery_id = payload.get('delivery_id')
         if not isinstance(job_id, int) or not isinstance(template_name, str) or not template_name:
             raise ValueError("job_id and template_name are required")
         if not isinstance(repo_name, str) or not REPO_NAME_PATTERN.match(repo_name):
@@ -209,7 +211,30 @@ class WebhookService:
         if type(check) is not int or not 0 <= check <= MAX_CHECKS:
             raise ValueError("Invalid check number")
 
-        result = self._ensure_runner(job_id, template_name, repo_name, org_name, delivery_id, check)
+        return backlog.attempt(payload, self._provision)
+
+    def _on_release(self, runner):
+        if not isinstance(runner, str) or not re.fullmatch(r'gcp-runner-(?:dependabot-)?[a-f0-9]{16}', runner):
+            raise ValueError("Invalid released runner")
+        # The original task remains in backoff. A failed early attempt should
+        # leave retries to that task rather than starting a second retry chain.
+        try:
+            if self.gcloud_client.find_instance_zone(runner) is None:
+                result = backlog.wake(runner, self._provision)
+                if result is not None:
+                    logger.info("Capacity check for %s: %s", runner, result['action'])
+                    return result
+        except Exception as exc:
+            logger.warning("Capacity check for %s deferred to original task (%s)", runner, type(exc).__name__)
+        return {'action': 'skipped', 'runner_name': None, 'reason': 'no early retry'}
+
+    def _provision(self, payload):
+        job_id = payload['job_id']
+        check = payload.get('check', 0)
+        delivery_id = payload.get('delivery_id')
+        result = self._ensure_runner(
+            job_id, payload['template_name'], payload['repo_name'], payload.get('org_name'), delivery_id, check
+        )
         if self.tasks_client.enabled and result['action'] in ('created', 'waiting'):
             if check < MAX_CHECKS:
                 self.tasks_client.enqueue_check(payload)
@@ -376,7 +401,7 @@ class WebhookService:
                 delivery_id,
             )
 
-    def _handle_completed_job(self, workflow_job, delivery_id=None):
+    def _handle_completed_job(self, workflow_job, delivery_id=None, repo_name=None, org_name=None):
         """Handle completed workflow job.
 
         Returns:
@@ -401,10 +426,7 @@ class WebhookService:
             return
 
         try:
-            self.gcloud_client.delete_runner_instance(
-                runner_name, delivery_id=delivery_id
-            )
-            return runner_name
+            zone = self.gcloud_client.delete_runner_instance(runner_name, delivery_id=delivery_id)
         except Exception as e:
             logger.error(
                 "Failed to delete runner %s: %s, delivery_id: %s",
@@ -413,3 +435,11 @@ class WebhookService:
                 delivery_id,
             )
             return runner_name
+
+        if zone and self.tasks_client.enabled:
+            try:
+                if backlog.release(runner_name, workflow_job.get('labels') or [], org_name, repo_name):
+                    self.tasks_client.enqueue_release(runner_name)
+            except Exception as exc:
+                logger.warning("Could not schedule capacity check for %s (%s)", runner_name, type(exc).__name__)
+        return runner_name

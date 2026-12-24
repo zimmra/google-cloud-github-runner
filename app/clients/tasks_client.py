@@ -14,6 +14,8 @@ from google.api_core import exceptions as gapi_exceptions
 
 logger = logging.getLogger(__name__)
 
+# Allow the asynchronous GCE delete to finish before checking the released slot.
+DELETE_DELAY_SECONDS = 25
 CHECK_DELAY_SECONDS = 180
 TASK_NAME_PREFIX = 'job-'
 PROVISION_PATH = '/tasks/provision'
@@ -59,6 +61,10 @@ class TasksClient:
         check = payload.get('check', 0) + 1
         return self.enqueue_provision({**payload, 'check': check}, payload['job_id'], payload.get('delivery_id'))
 
+    def enqueue_release(self, runner):
+        """One delayed capacity check per deleted VM, even on duplicate webhooks."""
+        return self._enqueue(f"released-{runner}", {'released_runner': runner}, DELETE_DELAY_SECONDS)
+
     def enqueue_provision(self, payload, job_id, delivery_id=None):
         """
         Enqueue one provisioning task for ``job_id`` carrying ``payload`` (a JSON-serialisable dict).
@@ -71,15 +77,17 @@ class TasksClient:
             RuntimeError: the queue is not configured.
             google.api_core.exceptions.GoogleAPICallError: Cloud Tasks refused the task.
         """
+        task_id = self.task_id_for(job_id)
+        if payload.get('check'):
+            task_id += f"-check-{payload['check']}"
+        return self._enqueue(task_id, payload, CHECK_DELAY_SECONDS if payload.get('check') else 0, delivery_id)
+
+    def _enqueue(self, task_id, payload, delay, delivery_id=None):
         if not self.enabled:
             raise RuntimeError('PROVISION_QUEUE, MANAGER_URL and PROVISION_INVOKER_EMAIL must be set to enqueue')
         from google.cloud import tasks_v2
         from google.protobuf import duration_pb2
-        task_id = self.task_id_for(job_id)
-        schedule_time = None
-        if payload.get('check'):
-            task_id += f"-check-{payload['check']}"
-            schedule_time = datetime.now(timezone.utc) + timedelta(seconds=CHECK_DELAY_SECONDS)
+        schedule_time = datetime.now(timezone.utc) + timedelta(seconds=delay) if delay else None
         task = tasks_v2.Task(
             name=f"{self.queue}/tasks/{task_id}",
             schedule_time=schedule_time,
@@ -92,12 +100,17 @@ class TasksClient:
                 oidc_token=tasks_v2.OidcToken(service_account_email=self.invoker_email, audience=self.manager_url),
             ),
         )
+        job_id = payload.get('job_id')
         try:
-            created = self._get_client().create_task(request=tasks_v2.CreateTaskRequest(parent=self.queue, task=task))
+            request = tasks_v2.CreateTaskRequest(parent=self.queue, task=task)
+            if 'released_runner' in payload:
+                # The signed completion webhook should never wait through client retries.
+                self._get_client().create_task(request=request, retry=None, timeout=2)
+                logger.info("Scheduled capacity check after deletion of %s", payload['released_runner'])
+                return 'enqueued'
+            created = self._get_client().create_task(request=request)
         except gapi_exceptions.AlreadyExists:
-            logger.info(
-                "Provisioning task for job %s already exists; ignoring redelivery, delivery_id: %s", job_id, delivery_id
-            )
+            logger.info("Task %s already exists, ignoring redelivery, delivery_id: %s", task_id, delivery_id)
             return 'duplicate'
         logger.info("Enqueued provisioning task %s for job %s, delivery_id: %s", created.name, job_id, delivery_id)
         return 'enqueued'

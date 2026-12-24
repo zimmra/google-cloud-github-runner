@@ -334,6 +334,19 @@ Set `spot = true` on an entry of `github_runners_types` to create that runner ty
 - Spot VMs use preemptible quota when the project has some, and the machine family's regular
   quota otherwise.
 
+### Completion-driven retries
+
+When Compute Engine refuses a VM for lack of quota, Cloud Tasks keeps the original provisioning
+task in backoff. The worker remembers up to 256 recent quota failures for three minutes. After a
+matching runner finishes and deletion starts, the manager schedules one authenticated capacity
+check for 25 seconds later. The delay allows the VM to release its quota.
+
+Once the VM is gone, the worker retries at most one waiting job from the same template and
+organization or repository scope. It checks GitHub again before provisioning. Each job still
+runs on a fresh VM. The original task remains responsible for retrying failures, including
+when the early check finds a deletion still in progress or lands on another worker. No extra
+permissions, scheduler or minimum instance count are needed.
+
 ### Cloud Tasks handoff
 
 Waiting for a VM, and falling back across zones, takes longer than GitHub's 10 second webhook
