@@ -7,6 +7,7 @@ from flask import Blueprint, request, jsonify
 from app.clients.gcloud_client import InstanceCreationError, QuotaExceededError, ZoneCapacityError
 from app.clients.github_client import JobStatusUnavailable
 from app.services import WebhookService
+from app.services.quota_backlog import AttemptInProgress
 from app.utils.security import verify_google_oidc_token
 
 logger = logging.getLogger(__name__)
@@ -33,15 +34,20 @@ def provision():
         return jsonify({'status': 'error', 'message': 'invalid payload'}), 200  # not worth retrying
 
     job_id = payload.get('job_id')
-    logger.info(
-        "Provisioning task %s attempt %s for job %s, delivery_id: %s",
-        request.headers.get('X-CloudTasks-TaskName', ''),
-        request.headers.get('X-CloudTasks-TaskRetryCount', '0'),
-        job_id,
-        payload.get('delivery_id'),
-    )
+    task_name = request.headers.get('X-CloudTasks-TaskName', '')
+    attempt = request.headers.get('X-CloudTasks-TaskRetryCount', '0')
+    if 'released_runner' in payload:
+        logger.info("Capacity check task %s attempt %s", task_name, attempt)
+    else:
+        logger.info(
+            "Provisioning task %s attempt %s for job %s, delivery_id: %s",
+            task_name, attempt, job_id, payload.get('delivery_id'),
+        )
     try:
         result = WebhookService().provision_from_task(payload)
+    except AttemptInProgress:
+        logger.info("Provisioning already in progress for job %s, retrying task", job_id)
+        return jsonify({'status': 'retry', 'reason': 'attempt in progress'}), 503
     except JobStatusUnavailable as e:
         logger.warning("GitHub status unavailable for job %s (%s), retrying task", job_id, e)
         return jsonify({'status': 'retry', 'reason': 'job status unavailable'}), 503
