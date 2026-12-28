@@ -44,6 +44,7 @@ module "cloud_run_github_runners_manager" {
         GCE_SPOT_FALLBACK_STANDARD = tostring(var.github_runners_spot_fallback_standard)
         ASYNC_PROVISIONING         = tostring(var.github_runners_manager_async_provisioning && !var.github_runners_manager_cloud_tasks)
         # Cloud Tasks handoff; empty values turn it off.
+        PROVISION_RETRY_SECONDS = tostring(var.github_runners_provision_retry_seconds)
         PROVISION_QUEUE         = var.github_runners_manager_cloud_tasks ? google_cloud_tasks_queue.github-runners-provision.id : ""
         MANAGER_URL             = var.github_runners_manager_cloud_tasks ? local.github_runners_manager_url : ""
         PROVISION_INVOKER_EMAIL = var.github_runners_manager_cloud_tasks ? module.service-account-github-runners-provisioner.email : ""

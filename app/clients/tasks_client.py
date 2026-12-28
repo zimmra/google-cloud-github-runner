@@ -3,12 +3,13 @@ Cloud Tasks client: one provisioning task per workflow job, named by the job id.
 
 The webhook enqueues instead of creating the VM itself, so it answers GitHub well inside the
 10 second delivery timeout, a redelivery cannot provision twice (the task name is the job id),
-and capacity or quota errors are retried by the queue with backoff. Adapted from upstream PR #95.
+and quota retries use delayed tasks. Adapted from upstream PR #95.
 """
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+import time
 
 from google.api_core import exceptions as gapi_exceptions
 
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 # Allow the asynchronous GCE delete to finish before checking the released slot.
 DELETE_DELAY_SECONDS = 25
 CHECK_DELAY_SECONDS = 180
+QUOTA_DELAYS = (15, 30, 60, 120)
 TASK_NAME_PREFIX = 'job-'
 PROVISION_PATH = '/tasks/provision'
 # Longest a single attempt may run before Cloud Tasks retries it (max 30 min): an attempt waits on
@@ -58,8 +60,32 @@ class TasksClient:
 
     def enqueue_check(self, payload):
         """A distinct name per check makes retries safe even after Cloud Tasks tombstones job-<id>."""
-        check = payload.get('check', 0) + 1
-        return self.enqueue_provision({**payload, 'check': check}, payload['job_id'], payload.get('delivery_id'))
+        followup = {**payload, 'check': payload.get('check', 0) + 1}
+        followup.pop('quota_attempt', None)
+        return self.enqueue_provision(followup, payload['job_id'], payload.get('delivery_id'))
+
+    @staticmethod
+    def _task_name(job_id, check):
+        name = TasksClient.task_id_for(job_id)
+        return f"{name}-check-{check}" if check else name
+
+    def enqueue_quota_retry(self, payload):
+        """A deterministic successor per delivery generation, within the original retry window."""
+        attempt = payload.get('quota_attempt', 0)
+        delay = QUOTA_DELAYS[min(attempt, len(QUOTA_DELAYS) - 1)]
+        now = int(time.time())
+        # Tasks already in the queue at rollout have no deadline.
+        deadline = payload.get('retry_until', now + self.retry_seconds)
+        if now >= deadline:
+            return 'expired'
+        delay = min(delay, deadline - now)
+        name = self._task_name(payload['job_id'], payload.get('check'))
+        retry = {**payload, 'quota_attempt': attempt + 1, 'retry_until': deadline}
+        return self._enqueue(f"{name}-quota-{attempt + 1}", retry, delay, payload.get('delivery_id'))
+
+    @property
+    def retry_seconds(self):
+        return int(os.environ.get('PROVISION_RETRY_SECONDS', '3600'))
 
     def enqueue_release(self, runner):
         """One delayed capacity check per deleted VM, even on duplicate webhooks."""
@@ -77,9 +103,9 @@ class TasksClient:
             RuntimeError: the queue is not configured.
             google.api_core.exceptions.GoogleAPICallError: Cloud Tasks refused the task.
         """
-        task_id = self.task_id_for(job_id)
-        if payload.get('check'):
-            task_id += f"-check-{payload['check']}"
+        task_id = self._task_name(job_id, payload.get('check'))
+        if 'retry_until' not in payload:
+            payload = {**payload, 'retry_until': int(time.time()) + self.retry_seconds}
         return self._enqueue(task_id, payload, CHECK_DELAY_SECONDS if payload.get('check') else 0, delivery_id)
 
     def _enqueue(self, task_id, payload, delay, delivery_id=None):

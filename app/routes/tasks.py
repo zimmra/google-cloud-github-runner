@@ -44,7 +44,8 @@ def provision():
             task_name, attempt, job_id, payload.get('delivery_id'),
         )
     try:
-        result = WebhookService().provision_from_task(payload)
+        service = WebhookService()
+        result = service.provision_from_task(payload)
     except AttemptInProgress:
         logger.info("Provisioning already in progress for job %s, retrying task", job_id)
         return jsonify({'status': 'retry', 'reason': 'attempt in progress'}), 503
@@ -54,8 +55,22 @@ def provision():
     except ValueError as e:
         logger.error("Provisioning task for job %s rejected: %s", job_id, e)
         return jsonify({'status': 'skipped', 'job_id': job_id}), 200
-    except (ZoneCapacityError, QuotaExceededError) as e:
-        # No capacity or quota right now: the queue retries with backoff while the job is queued.
+    except QuotaExceededError:
+        # Repeated 503s throttle the entire queue, including checks for newly freed capacity.
+        # Only acknowledge after recording a durable successor or reaching the deadline.
+        try:
+            outcome = service.tasks_client.enqueue_quota_retry(payload)
+        except Exception as exc:
+            logger.warning("Quota retry handoff failed for job %s (%s), retaining task", job_id, type(exc).__name__)
+            return jsonify({'status': 'retry', 'reason': 'quota handoff failed'}), 503
+        if outcome == 'expired':
+            logger.warning("Quota retry window exhausted for job %s", job_id)
+            return jsonify({'status': 'skipped', 'reason': 'retry window exhausted'}), 200
+        if outcome not in ('enqueued', 'duplicate'):
+            return jsonify({'status': 'retry', 'reason': 'unconfirmed quota handoff'}), 503
+        logger.info("Quota retry %s for job %s: %s", payload.get('quota_attempt', 0) + 1, job_id, outcome)
+        return jsonify({'status': 'deferred', 'reason': 'quota'}), 200
+    except ZoneCapacityError as e:
         logger.warning("Provisioning task for job %s: %s; Cloud Tasks will retry", job_id, e)
         return jsonify({'status': 'retry', 'reason': 'capacity or quota'}), 503
     except InstanceCreationError as e:
