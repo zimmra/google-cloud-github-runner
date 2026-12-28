@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import threading
+import time
 from app.clients import GitHubClient, GCloudClient, TasksClient
 from app.clients.gcloud_client import InsertPending
 from app.clients.github_client import JobStatusUnavailable
@@ -112,6 +113,11 @@ class WebhookService:
             delivery_id,
         )
 
+        if action == 'in_progress':
+            runner = workflow_job.get('runner_name') or ''
+            if isinstance(runner, str) and runner.startswith('gcp-runner-'):
+                logger.info("Runner %s assigned to job %s", runner, job_id)
+
         # https://docs.github.com/en/webhooks/webhook-events-and-payloads?actionType=queued#workflow_job
         if action == 'queued':
             template_name = None
@@ -211,13 +217,17 @@ class WebhookService:
         if type(check) is not int or not 0 <= check <= MAX_CHECKS:
             raise ValueError("Invalid check number")
 
+        attempt = payload.get('quota_attempt', 0)
+        if type(attempt) is not int or attempt < 0 or (attempt and 'retry_until' not in payload):
+            raise ValueError("Invalid quota attempt")
+        if 'retry_until' in payload and type(payload['retry_until']) is not int:
+            raise ValueError("Invalid retry deadline")
         return backlog.attempt(payload, self._provision)
 
     def _on_release(self, runner):
         if not isinstance(runner, str) or not re.fullmatch(r'gcp-runner-(?:dependabot-)?[a-f0-9]{16}', runner):
             raise ValueError("Invalid released runner")
-        # The original task remains in backoff. A failed early attempt should
-        # leave retries to that task rather than starting a second retry chain.
+        # Only the ordinary delivery schedules successors. An early check never forks the chain.
         try:
             if self.gcloud_client.find_instance_zone(runner) is None:
                 result = backlog.wake(runner, self._provision)
@@ -230,6 +240,9 @@ class WebhookService:
 
     def _provision(self, payload):
         job_id = payload['job_id']
+        if 'retry_until' in payload and time.time() >= payload['retry_until']:
+            logger.warning("Provisioning window exhausted for job %s", job_id)
+            return {'action': 'skipped', 'runner_name': None, 'reason': 'retry window exhausted'}
         check = payload.get('check', 0)
         delivery_id = payload.get('delivery_id')
         result = self._ensure_runner(
@@ -289,10 +302,13 @@ class WebhookService:
             if runner and runner['busy']:
                 continue
             if runner and runner['status'] == 'online':
+                if age >= CHECK_DELAY_SECONDS:
+                    logger.warning("Runner %s still idle at %ds while job %s waits", name, age, job_id)
                 return 'idle runner'
             if age < CHECK_DELAY_SECONDS:
                 return 'runner starting'
             if origin == str(job_id):
+                logger.warning("Runner %s offline or unregistered at %ds for job %s", name, age, job_id)
                 offline += 1
         if offline >= MAX_OFFLINE_PER_JOB:
             return 'offline runner limit'

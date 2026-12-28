@@ -336,14 +336,20 @@ Set `spot = true` on an entry of `github_runners_types` to create that runner ty
 
 ### Completion-driven retries
 
-When Compute Engine refuses a VM for lack of quota, Cloud Tasks keeps the original provisioning
-task in backoff. The worker remembers up to 256 recent quota failures for three minutes. After a
+When Compute Engine refuses a VM for lack of quota, the manager schedules a named retry on
+the same authenticated queue. Delays are 15, 30, 60 and then 120 seconds. A new task inherits
+the first request's deadline and assignment check number. Concurrent or redelivered attempts
+use the same successor name. A failed or ambiguous handoff returns HTTP 503 so Cloud Tasks
+retains the current task. This avoids [throttling unrelated jobs](https://cloud.google.com/tasks/docs/common-pitfalls)
+when the pool is full. Deliveries created before the rollout acquire a deadline on handoff.
+
+The worker remembers up to 256 recent quota failures for three minutes. After a
 matching runner finishes and deletion starts, the manager schedules one authenticated capacity
 check for 25 seconds later. The delay allows the VM to release its quota.
 
 Once the VM is gone, the worker retries at most one waiting job from the same template and
 organization or repository scope. It checks GitHub again before provisioning. Each job still
-runs on a fresh VM. The original task remains responsible for retrying failures, including
+runs on a fresh VM. The scheduled retry remains responsible for failures, including
 when the early check finds a deletion still in progress or lands on another worker. No extra
 permissions, scheduler or minimum instance count are needed.
 
@@ -369,9 +375,10 @@ account, which the route verifies.
   intervals, with at most two stale offline VMs for that job before replacements pause. Look for
   `Runner checks exhausted` in the manager logs if demand persists. No scheduler is needed.
   A job whose webhook never reaches the manager cannot start this recovery process.
-- Stockouts and quota errors answer `503`, and the queue retries with backoff (15 s up to 2 min)
-  for `github_runners_provision_retry_seconds` (default one hour). A burst larger than the quota
-  waits for VMs to finish instead of leaving jobs queued for good.
+- Stockouts still return HTTP 503. Confirmed quota failures use the delayed retries above.
+  The queue and manager share `github_runners_provision_retry_seconds` (one hour by default,
+  exposed to the manager as `PROVISION_RETRY_SECONDS`). Expired requests cannot provision,
+  including early checks triggered by a deletion.
 - At most `github_runners_provision_max_concurrent` (default 6) tasks run at once.
 - The manager scales to zero and Cloud Run bills CPU only during requests (`cpu_idle = true`,
   startup CPU boost on), so an idle manager costs nothing. A cold start delays the first webhook by
@@ -381,6 +388,27 @@ With `github_runners_manager_cloud_tasks = false`, `github_runners_manager_async
 (default `true`) answers the webhook at once and creates the VM in a background thread, which needs
 the manager's CPU allocated outside requests (`cpu_idle = false`) and one instance always running.
 With both `false`, the webhook waits for the VM, and GitHub may record the delivery as timed out.
+
+### Diagnose delayed or unused runners
+
+Compare the VM name in the creation log with `Runner … assigned to job …` from the signed
+in-progress event. The requesting job ID can differ from the assignment. During a pending
+job's pool check, the manager warns about runners still idle or offline after three minutes.
+A missing assignment log alone does not establish that the VM is unused.
+
+In Logs Explorer use this filter to find runner VMs deleted by Compute Engine on a timer.
+
+```text
+resource.type="gce_instance"
+protoPayload.methodName="compute.instances.deferredDelete"
+protoPayload.resourceName:"/instances/gcp-runner-"
+operation.last=true
+```
+
+For each result, compare the insert time with the configured VM lifetime. Look up the
+same name in the manager logs for creation, assignment and completion. Check the actual
+Actions job before treating a timer deletion as an abandoned VM. This diagnostic never
+terminates a runner or starts a replacement.
 
 ## Cleanup / Destroy
 

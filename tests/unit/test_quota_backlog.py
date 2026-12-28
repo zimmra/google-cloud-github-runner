@@ -160,9 +160,12 @@ def test_release_task_is_delayed_named_and_authenticated():
 
 
 @patch('app.routes.tasks.verify_google_oidc_token', return_value=({'email': 'invoker'}, ''))
-def test_queue_route_retains_original_retry_and_rechecks_on_release(verify, service, client):
+def test_queue_route_schedules_successor_and_rechecks_on_release(verify, service, client):
+    service.tasks_client.enqueue_quota_retry.return_value = 'enqueued'
     with patch('app.routes.tasks.WebhookService', return_value=service):
-        assert client.post('/tasks/provision', json=JOB).status_code == 503
+        response = client.post('/tasks/provision', json=JOB)
+        assert response.status_code == 200 and response.json['status'] == 'deferred'
+        service.tasks_client.enqueue_quota_retry.assert_called_once_with(JOB)
         service.handle_workflow_job(DONE)
         result = client.post('/tasks/provision', json=WAKE)
         assert result.status_code == 200 and result.json['action'] == 'created'
@@ -187,3 +190,42 @@ def test_replacement_attempt_preserves_its_check_number(service):
     assert service.provision_from_task(WAKE)['action'] == 'created'
     service.tasks_client.enqueue_check.assert_called_once_with(check)
     assert service.gcloud_client.create_runner_instance.call_args.kwargs['check'] == 3
+
+
+def test_deadline_blocks_both_early_and_scheduled_retries(service):
+    payload = dict(JOB, quota_attempt=2, retry_until=101)
+    with patch('app.services.webhook_service.time.time', return_value=100), pytest.raises(QuotaExceededError):
+        service.provision_from_task(payload)
+    service.handle_workflow_job(DONE)
+    with patch('app.services.webhook_service.time.time', return_value=101):
+        assert service.provision_from_task(WAKE)['reason'] == 'retry window exhausted'
+        assert service.provision_from_task(payload)['reason'] == 'retry window exhausted'
+    assert service.gcloud_client.create_runner_instance.call_count == 1
+    service.tasks_client.enqueue_quota_retry.assert_not_called()
+
+
+def test_early_failure_does_not_schedule_a_second_successor(service):
+    block(service)
+    service.handle_workflow_job(DONE)
+    service.gcloud_client.create_runner_instance.side_effect = QuotaExceededError()
+    assert service.provision_from_task(WAKE)['action'] == 'skipped'
+    service.tasks_client.enqueue_quota_retry.assert_not_called()
+
+
+def test_assignment_logging_does_not_touch_vm(service, caplog):
+    with caplog.at_level('INFO'):
+        event = {**DONE, 'action': 'in_progress', 'workflow_job': {'id': 123, 'runner_name': RUNNER}}
+        service.handle_workflow_job(event)
+    assert f'Runner {RUNNER} assigned to job 123' in caplog.text
+    service.gcloud_client.delete_runner_instance.assert_not_called()
+    service.gcloud_client.create_runner_instance.assert_not_called()
+
+
+@pytest.mark.parametrize('online,reason', [(True, 'idle runner'), (False, None)])
+def test_delayed_registration_diagnostics_respect_existing_pool_decisions(service, caplog, online, reason):
+    service.github_client.pool_runners.return_value = {RUNNER: {'busy': False, 'status': 'online'}} if online else {}
+    service.gcloud_client.live_pool.return_value = [(RUNNER, '456', '0', 190)]
+    assert service._wait_reason(456, 'gcp-suite', 'org/project', 'org', 1) == reason
+    assert RUNNER in caplog.text
+    assert '190s' in caplog.text
+    service.gcloud_client.delete_runner_instance.assert_not_called()

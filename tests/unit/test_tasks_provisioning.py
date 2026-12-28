@@ -57,7 +57,8 @@ class TestTasksClient:
         client._client = MagicMock()
         client._client.create_task.return_value.name = f'{QUEUE}/tasks/job-4242'
 
-        assert client.enqueue_provision(TASK_BODY, 4242, delivery_id='d-1') == 'enqueued'
+        with patch('app.clients.tasks_client.time.time', return_value=100):
+            assert client.enqueue_provision(TASK_BODY, 4242, delivery_id='d-1') == 'enqueued'
 
         request = client._client.create_task.call_args.kwargs['request']
         assert request.parent == QUEUE
@@ -65,7 +66,7 @@ class TestTasksClient:
         assert request.task.http_request.url == f'{MANAGER_URL}/tasks/provision'
         assert request.task.http_request.oidc_token.service_account_email == INVOKER
         assert request.task.http_request.oidc_token.audience == MANAGER_URL
-        assert json.loads(request.task.http_request.body) == TASK_BODY
+        assert json.loads(request.task.http_request.body) == dict(TASK_BODY, retry_until=3700)
         assert request.task.dispatch_deadline.seconds == 1800
 
     def test_redelivery_is_a_duplicate_not_a_second_task(self, queue_env):
@@ -322,12 +323,12 @@ class TestDelayedChecks:
         clock.now.return_value = datetime(2026, 12, 17, 21, 41, tzinfo=timezone.utc)
         client = TasksClient()
         client._client = MagicMock()
-        client.enqueue_check(TASK_BODY)
+        client.enqueue_check(dict(TASK_BODY, quota_attempt=2, retry_until=3700))
         task = client._client.create_task.call_args.kwargs['request'].task
         assert task.name == f'{QUEUE}/tasks/job-4242-check-1'
         assert task.schedule_time == datetime(2026, 12, 17, 21, 44, tzinfo=timezone.utc)
         assert task.http_request.oidc_token.service_account_email == INVOKER
-        assert json.loads(task.http_request.body) == dict(TASK_BODY, check=1)
+        assert json.loads(task.http_request.body) == dict(TASK_BODY, check=1, retry_until=3700)
 
     @pytest.fixture
     def service(self, queue_env):
@@ -434,3 +435,57 @@ class TestDelayedChecks:
         client = GCloudClient()
         assert list(client.live_pool('suite', None, 'acme/app')) == [('gcp-runner-app', '4242', None, 180)]
         assert len(list(client.live_pool('suite', 'acme', 'acme/app'))) == 2
+
+
+class TestQuotaSuccessors:
+    @pytest.fixture(autouse=True)
+    def clients(self):
+        with patch('app.services.webhook_service.GCloudClient'), patch('app.services.webhook_service.GitHubClient'):
+            yield
+
+    @pytest.mark.parametrize('previous,delay', [(0, 15), (1, 30), (2, 60), (3, 120), (8, 120)])
+    def test_retry_chain_preserves_check_deadline_and_identity(self, previous, delay, queue_env):
+        from datetime import datetime, timezone
+        client = TasksClient()
+        client._client = MagicMock()
+        body = dict(TASK_BODY, check=2, quota_attempt=previous, retry_until=3700)
+        with patch('app.clients.tasks_client.time.time', return_value=100), \
+                patch('app.clients.tasks_client.datetime') as clock:
+            clock.now.return_value = datetime.fromtimestamp(100, timezone.utc)
+            assert client.enqueue_quota_retry(body) == 'enqueued'
+        task = client._client.create_task.call_args.kwargs['request'].task
+        assert task.name == f'{QUEUE}/tasks/job-4242-check-2-quota-{previous + 1}'
+        assert task.schedule_time.timestamp() == 100 + delay
+        assert task.http_request.oidc_token.service_account_email == INVOKER
+        assert task.http_request.oidc_token.audience == MANAGER_URL
+        assert json.loads(task.http_request.body) == dict(body, quota_attempt=previous + 1)
+
+    def test_legacy_delivery_gets_a_bounded_deadline(self, queue_env, monkeypatch):
+        monkeypatch.setenv('PROVISION_RETRY_SECONDS', '900')
+        client = TasksClient()
+        client._client = MagicMock()
+        with patch('app.clients.tasks_client.time.time', return_value=100):
+            assert client.enqueue_quota_retry(TASK_BODY) == 'enqueued'
+        task = client._client.create_task.call_args.kwargs['request'].task
+        assert task.name == f'{QUEUE}/tasks/job-4242-quota-1'
+        assert json.loads(task.http_request.body) == dict(TASK_BODY, quota_attempt=1, retry_until=1000)
+
+    @pytest.mark.parametrize('error,code', [(gapi_exceptions.AlreadyExists('duplicate'), 200),
+                                            (gapi_exceptions.DeadlineExceeded('timeout'), 503)])
+    @patch('app.routes.tasks.verify_google_oidc_token', return_value=({'email': INVOKER}, ''))
+    def test_ambiguous_handoff_requires_retry_but_confirmed_duplicate_is_safe(self, verify, error, code, client, queue_env):
+        service = WebhookService()
+        service.tasks_client._client = MagicMock()
+        service.tasks_client._client.create_task.side_effect = error
+        with patch('app.routes.tasks.WebhookService', return_value=service), \
+                patch.object(service, '_ensure_runner', side_effect=QuotaExceededError()):
+            response = client.post('/tasks/provision', json=TASK_BODY)
+        assert response.status_code == code
+
+    @pytest.mark.parametrize('payload', [{'quota_attempt': -1}, {'quota_attempt': 1},
+                                         {'quota_attempt': True}, {'retry_until': 'invalid'}])
+    def test_invalid_retry_state_does_not_provision(self, payload):
+        service = WebhookService()
+        with patch.object(service, '_ensure_runner') as create, pytest.raises(ValueError):
+            service.provision_from_task(dict(TASK_BODY, **payload))
+        create.assert_not_called()
