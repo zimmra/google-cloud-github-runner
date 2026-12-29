@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 DELETE_DELAY_SECONDS = 25
 CHECK_DELAY_SECONDS = 180
 QUOTA_DELAYS = (15, 30, 60, 120)
+# A template named gcp-shared-* serves a label that always-on self-hosted runners carry too. Its
+# first task waits, so an idle one takes the job and the status check then creates no VM.
+SHARED_TEMPLATE_PREFIX = 'gcp-shared-'
+SHARED_DELAY_SECONDS = 30
 TASK_NAME_PREFIX = 'job-'
 PROVISION_PATH = '/tasks/provision'
 # Longest a single attempt may run before Cloud Tasks retries it (max 30 min): an attempt waits on
@@ -106,7 +110,13 @@ class TasksClient:
         task_id = self._task_name(job_id, payload.get('check'))
         if 'retry_until' not in payload:
             payload = {**payload, 'retry_until': int(time.time()) + self.retry_seconds}
-        return self._enqueue(task_id, payload, CHECK_DELAY_SECONDS if payload.get('check') else 0, delivery_id)
+        if payload.get('check'):
+            delay = CHECK_DELAY_SECONDS
+        elif str(payload.get('template_name', '')).startswith(SHARED_TEMPLATE_PREFIX):
+            delay = SHARED_DELAY_SECONDS
+        else:
+            delay = 0
+        return self._enqueue(task_id, payload, delay, delivery_id)
 
     def _enqueue(self, task_id, payload, delay, delivery_id=None):
         if not self.enabled:

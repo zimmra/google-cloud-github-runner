@@ -353,6 +353,14 @@ runs on a fresh VM. The scheduled retry remains responsible for failures, includ
 when the early check finds a deletion still in progress or lands on another worker. No extra
 permissions, scheduler or minimum instance count are needed.
 
+### Runners shared with always-on machines
+
+A job can be served both by your own always-on self-hosted runners and, when they are busy, by
+one-use VMs. Name the instance template `gcp-shared-<name>`, give your own runners the label
+`gcp-shared-<name>`, and have the workflow ask for only that label. With the Cloud Tasks handoff,
+the first task for such a job waits 30 seconds. An idle runner of yours takes the job meanwhile,
+and the task then finds it no longer queued and creates no VM.
+
 ### Cloud Tasks handoff
 
 Waiting for a VM, and falling back across zones, takes longer than GitHub's 10 second webhook
