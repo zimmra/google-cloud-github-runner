@@ -330,6 +330,20 @@ class TestDelayedChecks:
         assert task.http_request.oidc_token.service_account_email == INVOKER
         assert json.loads(task.http_request.body) == dict(TASK_BODY, check=1, retry_until=3700)
 
+    @pytest.mark.parametrize('template,delay', [('gcp-shared-browser', 30), ('gcp-ubuntu-24-04-8core', None)])
+    @patch('app.clients.tasks_client.datetime')
+    def test_only_a_shared_pool_waits_before_its_first_runner(self, clock, template, delay, queue_env):
+        from datetime import datetime, timezone
+        clock.now.return_value = datetime(2026, 12, 17, 21, 41, tzinfo=timezone.utc)
+        client = TasksClient()
+        client._client = MagicMock()
+        client.enqueue_provision(dict(TASK_BODY, template_name=template), 4242)
+        task = client._client.create_task.call_args.kwargs['request'].task
+        if delay is None:
+            assert task.schedule_time is None
+        else:
+            assert task.schedule_time == datetime(2026, 12, 17, 21, 41, delay, tzinfo=timezone.utc)
+
     @pytest.fixture
     def service(self, queue_env):
         with patch('app.services.webhook_service.GCloudClient'), patch('app.services.webhook_service.GitHubClient'):
