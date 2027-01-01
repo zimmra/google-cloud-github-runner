@@ -1,96 +1,72 @@
 # AGENTS.md
 
-This file provides guidance to AI agents when working with code in this repository.
+Guidance for AI agents working in this repository.
 
-## System Architecture
+## Architecture
 
-This document provides a high-level overview of the `google-cloud-github-runner` system, a self-hosted GitHub Actions Runners manager to start ephemeral Google Compute Engine (GCE) instances to run the CI jobs. It manages the lifecycle of these runners, ensuring they are registered with GitHub and deleted after use.
+A manager for self-hosted GitHub Actions runners: it starts an ephemeral Google Compute Engine (GCE)
+VM for each CI job, registers it with GitHub and deletes it after use.
 
-## Components
+- **Flask app (`app/`)**
+  - `routes/webhook.py` receives `workflow_job` events from GitHub.
+  - `services/webhook_service.py` orchestrates runner creation.
+  - `clients/gcloud_client.py` creates and deletes instances.
+  - `clients/github_client.py` makes single-use JIT runner configurations and manages runners.
+- **Google Cloud (`gcp/`, Terraform):** Cloud Run hosts the app, Compute Engine runs the runners,
+  Secret Manager holds the GitHub App private key and webhook secret, and Cloud Build builds the
+  app's Docker image.
+- **Stack:** Python, Flask and the Google Cloud SDK, with HTML, Jinja and JavaScript pages.
 
-### 1. Flask Application (`app/`)
-The core logic resides in a Flask web application.
-- **Webhook Handler (`app/routes/webhook.py`)**: Receives `workflow_job` events from GitHub.
-- **Webhook Service (`app/services/webhook_service.py.py`)**: Orchestrates the runner creation process.
-- **GCloud Client (`app/clients/gcloud_client.py`)**: Interacts with Google Cloud APIs to create and delete instances.
-- **GitHub Client (`app/clients/github_client.py`)**: Interacts with GitHub APIs to generate single-use JIT runner configurations and manage runners.
+### Creating a runner
 
-### 2. Google Cloud Infrastructure (`gcp/`)
-The infrastructure is managed via Terraform.
-- **Cloud Run**: Hosts the Python Flask application.
-- **Compute Engine**: Runs the ephemeral GitHub runners.
-- **Secret Manager**: Stores sensitive secrets (GitHub App private key, webhook secret).
-- **Cloud Build**: Builds the Docker image for the Flask app.
+1. GitHub sends a `workflow_job.queued` event to the app.
+2. The app validates the webhook signature and checks that the job's labels match a supported runner
+   template.
+3. It requests a single-use JIT runner configuration from GitHub, which registers one ephemeral
+   runner.
+4. It creates a GCE instance whose startup script starts the runner agent
+   (`run.sh --jitconfig`) with that configuration.
 
-## Workflows
+### Cleaning up
 
-### Runner Creation Flow
-1. **Webhook**: GitHub sends a `workflow_job.queued` event to the Flask app.
-2. **Validation**: The app validates the webhook signature and checks if the job labels match a supported runner template.
-3. **JIT Config Generation**: The app requests a single-use JIT runner configuration from GitHub (this registers one ephemeral runner).
-4. **Instance Creation**: The app creates a GCE instance using a startup script that starts the GitHub runner agent (`run.sh --jitconfig`) with that configuration.
+Runners are ephemeral: each runs one job and stops. On `workflow_job.completed` the app deletes the
+instance with the runner's ID.
 
-### Runner Cleanup Flow
-- **Ephemeral Runners**: The runners are configured to be ephemeral (run once and terminate).
-- **GCE Deletion**: GitHub sends a `workflow_job.completed` event to the Flask app. The GCE instance with the runner ID is deleted.
+## Where files go
 
-## Directory Structure
+- A file goes in a folder for its area, beside the files like it: app code in `app/`, Terraform and
+  VM startup scripts in `gcp/`, helper scripts in `tools/`, tests in `tests/`. Split a folder that
+  collects unrelated files.
+- The top level holds only the project's documents and the files a tool or GitHub reads there.
+  `tests/unit/test_layout.py` refuses a new one.
+- New documents go in `docs/<topic>/`, or in the README of the folder they describe.
 
-- `app/`: Python source code for the Flask application.
-- `gcp/`: Terraform configuration for Google Cloud resources.
-- `tests/`: Pytest test suite.
-- `scripts/`: Utility scripts.
+## Coding style
 
-## Technologies Used
+Indent with spaces, except in shell scripts, which use tabs.
 
-*   **Backend:** Python, Flask, Google Cloud SDK
-*   **Frontend:** HTML, Jinja, JavaScript
+### Python
 
-## Python Coding Style
+Code must pass
+`flake8 --ignore=W292,W503 --max-line-length=127 --show-source --statistics *.py app/*.py app/routes/*.py app/services/*.py app/clients/*.py app/utils/*.py tests/*.py tests/integration/*.py tests/unit/*.py`:
+lines of at most 127 characters and no whitespace on blank lines. A missing newline at the end of a
+file (W292) and a line break before a binary operator (W503) are allowed.
 
-Follow these coding style rules when writing Python code:
+### Terraform
 
-*   **Linter:** Code must pass `flake8 --ignore=W292,W503 --max-line-length=127 --show-source --statistics *.py app/*.py app/routes/*.py app/services/*.py app/clients/*.py app/utils/*.py tests/*.py tests/integration/*.py tests/unit/*.py`
-*   **Line Length:** Maximum line length is 127 characters
-*   **Blank Lines:** No blank line should contain whitespace (trailing whitespace is not allowed)
-*   **End of File:** W292 is ignored (no blank line required at end of file)
-*   **Binary Operator:** W503 for line break before binary operator is ignored
-*   **Spaces:** Indent with spaces
+Code must pass `terraform fmt -recursive -check -diff gcp`, `tflint --chdir gcp` and `tfsec gcp`.
 
-## Terraform Coding Style
+### Shell
 
-Follow these coding style rules when writing Terraform code:
-
-*   **Format:** Code must pass `terraform fmt -recursive -check -diff gcp`
-*   **Linter:** Code must pass `tflint --chdir gcp`
-*   **Security:** Code must pass `tfsec gcp`
-*   **Spaces:** Indent with spaces
-
-## Bash and Shell Script Coding Style
-
-Follow these coding style rules when writing Terraform code:
-
-*   **Linter:** Code must pass `shellcheck tools/*.sh && shellcheck gcp/*.sh && shellcheck gcp/startup/*.sh`
-*   **Tabs:** Indent with tabs
+Scripts must pass `shellcheck tools/*.sh && shellcheck gcp/*.sh && shellcheck gcp/startup/*.sh`.
 
 ## Testing
 
-Follow these guidelines when working with tests:
+Use pytest, with tests in `tests/`. Write tests for a new feature or a change to existing code, and
+run them after every change:
 
-*   **Test Framework:** Use pytest for all test cases
-*   **Test Location:** Write test cases in the `tests/` directory
-*   **Running Tests:** Always run tests after making changes using `python -m pytest tests/ -v`
-*   **Test Coverage:** When adding new features or modifying existing code, write corresponding test cases
-*   **Test Verification:** After writing test cases, run them to ensure they pass
-
-Example commands:
 ```bash
-# Run all tests
-python -m pytest tests/ -v
-
-# Run specific test file
-python -m pytest tests/test_api.py -v
-
-# Run tests with coverage
-python -m pytest tests/ --cov
+python -m pytest tests/ -v                    # all tests
+python -m pytest tests/unit/test_app.py -v    # one file
+python -m pytest tests/ --cov                 # with coverage
 ```
